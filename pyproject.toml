@@ -12,6 +12,11 @@ dependencies = [
     "numpy>=1.24",
     "torch>=2.0",
     "tensorflow>=2.13",
+    "transformers>=4.40",
+    "datasets>=2.14",
+    "huggingface_hub>=0.24",
+    "sentencepiece",
+    "protobuf",
 ]
 
 [project.optional-dependencies]
