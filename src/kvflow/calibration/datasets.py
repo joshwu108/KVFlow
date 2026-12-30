@@ -78,7 +78,7 @@ class CalibrationDataset:
     """Streaming loader producing sampled token-id documents for calibration.
 
     Draws a 50/50 mixture of FineWeb and OpenR1-Math, applies the length and
-    quality filters from Appendix B.1, and balances short (< 8K) vs long
+    quality filters, and balances short (< 8K) vs long
     (>= 8K) documents so that roughly half the calibration tokens come from
     each length regime.
     """
@@ -195,7 +195,7 @@ class CalibrationDataset:
             if not text:
                 continue
 
-            # Quality filter (Appendix B.1: quality >= 0.95).
+            # Drop documents below the configured quality score.
             quality = example.get("quality", None)
             if quality is not None:
                 try:
@@ -281,7 +281,7 @@ def build_calibration_config(
     total_tokens: int | None = None,
     seed: int = 42,
 ) -> CalibrationConfig:
-    """Build a :class:`CalibrationConfig` with paper-default values."""
+    """Build a :class:`CalibrationConfig` with the default token budget for the model."""
 
     if total_tokens is None:
         total_tokens = (

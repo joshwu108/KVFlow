@@ -5,6 +5,9 @@ per-layer key/value caches
 
 Protocol
 
+* capture keys *before* the rotary position embedding (RoPE) is applied, by
+  hooking each attention layer's ``k_proj`` / ``v_proj`` output. Hugging Face
+  caches keys after rotation, so ``past_key_values`` cannot be used directly
 * exclude the first ``s = 4`` attention-sink tokens and the last
   ``w = 128`` sliding-window tokens from compression
 * flatten each token's key/value across heads and concatenate across layers
@@ -18,7 +21,8 @@ captured caches to NumPy for the downstream PCA stage.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import numpy as np
@@ -41,9 +45,11 @@ except ImportError:  # pragma: no cover - torch optional for pure-NumPy referenc
     PreTrainedTokenizerBase = object  # type: ignore[misc,assignment]
     _TORCH_AVAILABLE = False
 
-# Paper defaults (Appendix B / Section 2).
+# Tokens left uncompressed at each end of a sequence, so excluded from calibration.
 DEFAULT_SINK_TOKENS = 4
 DEFAULT_SLIDING_WINDOW = 128
+KEY_PROJ_SUFFIX = "k_proj"
+VALUE_PROJ_SUFFIX = "v_proj"
 
 
 @dataclass
@@ -56,6 +62,9 @@ class KVCacheConfig:
     dtype: str = "float16"  # model weight dtype
     device: str | None = None  # None -> auto (mps/cuda/cpu)
     max_seq_len: int | None = None  # truncate docs longer than this
+    # True: keys captured before RoPE (the default). False: keys read from
+    # the model's cache, i.e. with positional rotations still applied.
+    remove_rope: bool = True
 
 
 @dataclass
@@ -158,15 +167,108 @@ class KVCacheExtractor:
 
         input_ids = torch.from_numpy(token_ids).unsqueeze(0).to(self.device)  # (1, seq)
 
-        with torch.no_grad():
-            outputs = self.model(
-                input_ids=input_ids,
-                use_cache=True,
-                return_dict=True,
-            )
-
-        past = outputs.past_key_values
+        if self.config.remove_rope:
+            past = self._forward_capturing_projections(input_ids)
+        else:
+            with torch.no_grad():
+                outputs = self.model(
+                    input_ids=input_ids, use_cache=True, return_dict=True
+                )
+            past = outputs.past_key_values
         return self._parse_past_key_values(past, num_input_tokens=token_ids.shape[0])
+
+    # ------------------------------------------------------------------ #
+    # Internal: pre-RoPE capture via projection hooks
+    # ------------------------------------------------------------------ #
+    def _forward_capturing_projections(
+        self, input_ids: torch.Tensor
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+        """Run a prefill pass and return per-layer pre-RoPE (key, value) pairs.
+
+        RoPE rotates keys after ``k_proj`` and before they are cached, so the
+        ``k_proj`` output is exactly the key with positional rotations undone.
+        Values are never rotated; ``v_proj`` output equals the cached value.
+        Each returned tensor has the cache layout ``(1, kv_heads, seq, head_dim)``.
+        """
+        key_modules = self._find_projection_modules(KEY_PROJ_SUFFIX)
+        value_modules = self._find_projection_modules(VALUE_PROJ_SUFFIX)
+
+        with (
+            self._capture_outputs(key_modules) as keys,
+            self._capture_outputs(value_modules) as values,
+            torch.no_grad(),
+        ):
+            self.model(input_ids=input_ids, use_cache=False, return_dict=True)
+
+        if len(keys) != len(key_modules) or len(values) != len(value_modules):
+            raise RuntimeError(
+                "Projection hooks did not fire once per layer "
+                f"(keys={len(keys)}, values={len(values)}, "
+                f"layers={len(key_modules)})."
+            )
+        return tuple(
+            (self._split_heads(keys[i]), self._split_heads(values[i]))
+            for i in range(len(key_modules))
+        )
+
+    def _find_projection_modules(self, suffix: str) -> list[torch.nn.Module]:
+        """Return the per-layer projection modules named ``suffix``, in layer order."""
+        modules = [
+            module
+            for name, module in self.model.named_modules()
+            if name.split(".")[-1] == suffix
+        ]
+        num_layers = int(self.hf_config.num_hidden_layers)
+        if len(modules) != num_layers:
+            raise RuntimeError(
+                f"Expected {num_layers} `{suffix}` modules (one per layer) but "
+                f"found {len(modules)} in {self.config.model_name}. Pre-RoPE "
+                "capture needs separate key/value projections; set "
+                "remove_rope=False to read the rotated cache instead."
+            )
+        return modules
+
+    @staticmethod
+    @contextmanager
+    def _capture_outputs(
+        modules: list[torch.nn.Module],
+    ) -> Iterator[dict[int, torch.Tensor]]:
+        """Record each module's forward output, keyed by its index in ``modules``."""
+        captured: dict[int, torch.Tensor] = {}
+
+        def make_hook(index: int):
+            def hook(_module, _inputs, output) -> None:
+                captured[index] = output.detach()
+
+            return hook
+
+        handles = [
+            module.register_forward_hook(make_hook(i))
+            for i, module in enumerate(modules)
+        ]
+        try:
+            yield captured
+        finally:
+            for handle in handles:
+                handle.remove()
+
+    def _split_heads(self, projected: torch.Tensor) -> torch.Tensor:
+        """``(1, seq, kv_heads * head_dim)`` -> ``(1, kv_heads, seq, head_dim)``."""
+        batch, seq_len, width = projected.shape
+        num_kv_heads = self._num_kv_heads()
+        return projected.view(
+            batch, seq_len, num_kv_heads, width // num_kv_heads
+        ).transpose(1, 2)
+
+    def _num_kv_heads(self) -> int:
+        hf_config = self.hf_config
+        return int(
+            getattr(
+                hf_config,
+                "num_key_value_heads",
+                getattr(hf_config, "num_attention_heads", 8),
+            )
+        )
 
     def extract_many(
         self,
@@ -229,13 +331,7 @@ class KVCacheExtractor:
     ) -> ExtractedKVCaches:
         hf_config = self.hf_config
         num_layers = int(getattr(hf_config, "num_hidden_layers", len(past_key_values)))
-        num_kv_heads = int(
-            getattr(
-                hf_config,
-                "num_key_value_heads",
-                getattr(hf_config, "num_attention_heads", 8),
-            )
-        )
+        num_kv_heads = self._num_kv_heads()
         head_dim = int(
             getattr(hf_config, "head_dim", None)
             or getattr(hf_config, "hidden_size", 4096)
@@ -302,8 +398,15 @@ class KVCacheExtractor:
     def _iter_layer_pairs(past_key_values, num_layers: int):
         """Yield (key, value) tensor pairs per layer from past_key_values.
 
-        Handles both the plain-tuple format and Hugging Face ``DynamicCache``.
+        Handles the plain-tuple format and both Hugging Face ``DynamicCache``
+        layouts (``.layers[i].keys`` and the older ``.key_cache[i]``).
         """
+        cache_layers = getattr(past_key_values, "layers", None)
+        if cache_layers is not None:
+            for i in range(num_layers):
+                yield cache_layers[i].keys, cache_layers[i].values
+            return
+
         # DynamicCache (transformers >= 4.46 style).
         key_cache = getattr(past_key_values, "key_cache", None)
         value_cache = getattr(past_key_values, "value_cache", None)

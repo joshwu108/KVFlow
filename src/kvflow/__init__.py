@@ -1,6 +1,6 @@
 """KVFlow — attention in compressed KV-cache space.
 
-Research prototype extending arXiv:2511.01815. NumPy + PyTorch + TensorFlow.
+Research prototype. NumPy + PyTorch + TensorFlow.
 """
 
 __version__ = "0.1.0"

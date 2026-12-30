@@ -1,6 +1,7 @@
 """Tests for the PCA basis identifier (no network required)."""
 
 import numpy as np
+import pytest
 
 from kvflow.calibration.pca import (
     PCABasisIdentifier,
@@ -124,7 +125,7 @@ def test_pca_save_load_roundtrip(tmp_path):
 def test_pca_config_defaults():
     config = PCAConfig()
     assert config.rank == 10_000
-    assert config.n_iter == 4
+    assert config.n_iter == 8
     assert config.oversample == 10
     assert config.backend == "numpy"
     assert config.center is True
@@ -155,3 +156,56 @@ def test_pca_fit_result_is_dataclass():
     result = PCAFitResult(key=key, value=value, config=PCAConfig())
     assert result.key is key
     assert result.value is value
+
+
+def _flat_spectrum_matrix(seed: int = 7) -> np.ndarray:
+    """Matrix whose singular values decay slowly, where a single pass is inaccurate."""
+    rng = np.random.default_rng(seed)
+    num_tokens, num_features = 600, 300
+    U, _ = np.linalg.qr(rng.standard_normal((num_tokens, num_features)))
+    V, _ = np.linalg.qr(rng.standard_normal((num_features, num_features)))
+    spectrum = np.linspace(2.0, 1.0, num_features)
+    return ((U * spectrum) @ V.T).astype(np.float32)
+
+
+def _top_singular_value_error(backend: str, n_iter: int, rank: int = 10) -> float:
+    matrix = _flat_spectrum_matrix()
+    config = PCAConfig(
+        rank=rank, backend=backend, n_iter=n_iter, center=False, device="cpu"
+    )
+    basis = PCABasisIdentifier(config).fit(matrix, matrix).key
+    exact = np.linalg.svd(matrix, compute_uv=False)[:rank]
+    return float(np.max(np.abs(basis.singular_values - exact) / exact))
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_power_iterations_improve_singular_value_accuracy(backend):
+    single_pass_error = _top_singular_value_error(backend, n_iter=0)
+    iterated_error = _top_singular_value_error(backend, n_iter=30)
+
+    assert single_pass_error > 0.05, "test matrix should be hard for a single pass"
+    assert iterated_error < single_pass_error / 5
+    assert iterated_error < 0.02
+
+
+def test_numpy_and_torch_backends_agree_with_power_iterations():
+    matrix, _ = _make_low_rank_matrix(400, 120, 8)
+    bases = [
+        PCABasisIdentifier(PCAConfig(rank=8, backend=backend, n_iter=3, device="cpu"))
+        .fit(matrix, matrix)
+        .key
+        for backend in ("numpy", "torch")
+    ]
+
+    np.testing.assert_allclose(
+        bases[0].singular_values, bases[1].singular_values, rtol=1e-3
+    )
+    # Singular vectors are defined up to sign, so compare the projectors.
+    np.testing.assert_allclose(
+        bases[0].Vt.T @ bases[0].Vt, bases[1].Vt.T @ bases[1].Vt, atol=1e-3
+    )
+
+
+def test_negative_n_iter_is_rejected():
+    with pytest.raises(ValueError, match="n_iter"):
+        PCABasisIdentifier(PCAConfig(n_iter=-1))

@@ -4,15 +4,14 @@ Computes the orthonormal PCA projection matrix ``V`` (stored as ``V.T``) used to
 decorrelate KV-cache features.
 
 * center the calibration matrix: ``C_centered = C - mu``
-* randomized SVD (Halko et al., 2011): ``SVD(C_centered) = U Sigma V.T``
+* randomized SVD with subspace iteration: ``SVD(C_centered) = U Sigma V.T``
 * truncate to the top-``rank`` principal components
 * store ``V.T`` (shape ``rank x num_features``) separately for keys and values
 
 Two compute paths are provided:
 
 * ``numpy`` reference implementation (CPU, deterministic)
-* ``torch`` GPU implementation (MPS / CUDA) matching the paper's
-  single-H100 GPU calibration
+* ``torch`` GPU implementation (MPS / CUDA) for full-size calibration runs
 """
 
 from __future__ import annotations
@@ -32,10 +31,10 @@ except ImportError:  # pragma: no cover
 
 ComputeBackend = Literal["numpy", "torch"]
 
-# Paper defaults (Appendix B.1).
+# Default truncation ranks and randomized-SVD settings.
 DEFAULT_RANK = 10_000  # principal components kept (Llama/Mistral/MN-Minitron)
 DEFAULT_QWEN_RANK = 8_000  # principal components kept (Qwen)
-DEFAULT_N_ITER = 4  # power iterations for randomized SVD (paper uses 88)
+DEFAULT_N_ITER = 8  # subspace (power) iterations for randomized SVD
 DEFAULT_OVERSAMPLE = 10  # extra random probes beyond rank
 
 
@@ -75,11 +74,29 @@ class PCAFitResult:
     config: PCAConfig
 
 
+def project_onto_basis(matrix: np.ndarray, basis: PCABasis) -> np.ndarray:
+    """Map ``(num_tokens, num_features)`` rows to PCA coordinates ``(num_tokens, rank)``.
+
+    Only shared (non per-layer) bases are supported, since a per-layer basis
+    has no single coordinate system for a concatenated feature vector.
+    """
+    if basis.per_layer:
+        raise ValueError("project_onto_basis requires a basis shared by all layers.")
+    matrix = np.asarray(matrix, dtype=np.float32)
+    if matrix.ndim != 2 or matrix.shape[1] != basis.num_features:
+        raise ValueError(
+            f"Expected shape (num_tokens, {basis.num_features}), got {matrix.shape}"
+        )
+    return (matrix - basis.mean) @ basis.Vt.T
+
+
 class PCABasisIdentifier:
     """Identifies the PCA decorrelation basis from calibrated KV-cache matrices."""
 
     def __init__(self, config: PCAConfig | None = None):
         self.config = config or PCAConfig()
+        if self.config.n_iter < 0:
+            raise ValueError(f"n_iter must be >= 0, got {self.config.n_iter}")
         if self.config.backend == "torch" and not _TORCH_AVAILABLE:
             raise ImportError("PyTorch is required for the 'torch' backend.")
         self.device = self.config.device or (
@@ -132,7 +149,7 @@ class PCABasisIdentifier:
     ) -> PCAFitResult:
         """Fit PCA bases directly from an :class:`ExtractedKVCaches`.
 
-        When ``per_layer=False`` (default, matching the paper's global basis),
+        When ``per_layer=False`` (default, one basis shared by all layers),
         per-layer feature matrices are concatenated along the feature axis into
         a single ``(num_tokens, total_features)`` matrix before fitting.
         """
@@ -224,7 +241,7 @@ class PCABasisIdentifier:
     def _randomized_svd_numpy(
         self, matrix: np.ndarray, rank: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """NumPy reference implementation of randomized SVD (Halko et al., 2011)."""
+        """NumPy reference implementation of randomized SVD."""
 
         mean = matrix.mean(axis=0) if self.config.center else np.zeros(matrix.shape[1])
         centered = matrix - mean
@@ -234,11 +251,15 @@ class PCABasisIdentifier:
         rng = np.random.default_rng(0)
         omega = rng.standard_normal((num_features, l)).astype(np.float32)
 
-        # Range capture: Y = A @ Omega
-        Y = centered @ omega  # (num_tokens, l)
-
-        # Orthonormalize Y -> Q
-        Q, _ = np.linalg.qr(Y, mode="reduced")  # (num_tokens, l)
+        # Range capture Q = orth(A @ Omega), then randomized subspace iteration
+        # each pass multiplies by A.T then A,
+        # sharpening Q towards the top singular subspace. Re-orthonormalizing
+        # after every multiply keeps small singular directions from being lost
+        # to float32 round-off.
+        Q, _ = np.linalg.qr(centered @ omega, mode="reduced")  # (num_tokens, l)
+        for _ in range(self.config.n_iter):
+            Z, _ = np.linalg.qr(centered.T @ Q, mode="reduced")  # (num_features, l)
+            Q, _ = np.linalg.qr(centered @ Z, mode="reduced")
 
         # Small SVD of Q.T @ A
         B = Q.T @ centered  # (l, num_features)
@@ -258,7 +279,7 @@ class PCABasisIdentifier:
     def _randomized_svd_torch(
         self, matrix: np.ndarray, rank: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """GPU (MPS/CUDA) randomized SVD matching the paper's calibration path."""
+        """GPU (MPS/CUDA) randomized SVD; mirrors the NumPy reference."""
 
         assert _TORCH_AVAILABLE
         device = torch.device(self.device)
@@ -279,8 +300,11 @@ class PCABasisIdentifier:
             (num_features, l), device=device, dtype=dtype, generator=rng
         )
 
-        Y = centered @ omega  # (num_tokens, l)
-        Q, _ = torch.linalg.qr(Y, mode="reduced")
+        # Same subspace iteration as the NumPy reference.
+        Q, _ = torch.linalg.qr(centered @ omega, mode="reduced")  # (num_tokens, l)
+        for _ in range(self.config.n_iter):
+            Z, _ = torch.linalg.qr(centered.T @ Q, mode="reduced")
+            Q, _ = torch.linalg.qr(centered @ Z, mode="reduced")
 
         B = Q.T @ centered  # (l, num_features)
         _, s, Vt = torch.linalg.svd(B, full_matrices=False)
@@ -291,7 +315,12 @@ class PCABasisIdentifier:
         total_var = float((centered**2).sum().cpu()) + 1e-12
         evr = (s_rank**2 / total_var).cpu().numpy()
 
-        return Vt_rank, mean.to(dtype=torch.float32).cpu().numpy(), s_rank, evr
+        return (
+            Vt_rank,
+            mean.to(dtype=torch.float32).cpu().numpy(),
+            s_rank.cpu().numpy(),
+            evr,
+        )
 
     # ------------------------------------------------------------------ #
     # Persistence
