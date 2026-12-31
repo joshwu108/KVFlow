@@ -8,6 +8,7 @@ from kvflow.calibration.bit_allocation import (
     BitAllocationConfig,
     QuantGroup,
     allocate_bits,
+    allocate_bits_for_budgets,
     apply_allocation,
     bit_budget_for_ratio,
 )
@@ -16,12 +17,14 @@ from kvflow.calibration.datasets import (
     CalibrationDataset,
     CalibrationDoc,
     build_calibration_config,
+    summarize_documents,
 )
 from kvflow.calibration.kv_extractor import (
     ExtractedKVCaches,
     KVCacheConfig,
     KVCacheExtractor,
     LayerKVCache,
+    concat_layer_features,
 )
 from kvflow.calibration.pca import (
     PCABasis,
@@ -47,8 +50,11 @@ __all__ = [
     "PCAFitResult",
     "QuantGroup",
     "allocate_bits",
+    "allocate_bits_for_budgets",
     "apply_allocation",
     "bit_budget_for_ratio",
     "build_calibration_config",
+    "concat_layer_features",
     "project_onto_basis",
+    "summarize_documents",
 ]

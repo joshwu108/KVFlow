@@ -10,6 +10,7 @@ from kvflow.calibration.bit_allocation import (
     BitAllocationConfig,
     QuantGroup,
     allocate_bits,
+    allocate_bits_for_budgets,
     apply_allocation,
     bit_budget_for_ratio,
 )
@@ -112,10 +113,10 @@ def test_error_does_not_increase_with_budget():
 
 def test_high_variance_components_receive_at_least_as_many_bits():
     config = BitAllocationConfig(
-        group_sizes=(1,), bit_widths=(2, 4, 8), group_header_bits=0, max_rows=None
+        group_sizes=(4,), bit_widths=(2, 4, 8), group_header_bits=0, max_rows=None
     )
 
-    allocation = allocate_bits(_projected(200, 12, seed=5), 30, config)
+    allocation = allocate_bits(_projected(200, 24, seed=5), 4 * (8 + 4 + 2), config)
 
     bits = allocation.bits_per_component()
     assert bits[0] > 0
@@ -273,3 +274,31 @@ def test_project_onto_basis_rejects_bad_input():
     per_layer = PCABasis(**{**basis.__dict__, "per_layer": True})
     with pytest.raises(ValueError, match="shared"):
         project_onto_basis(np.zeros((3, 4), dtype=np.float32), per_layer)
+
+
+def test_solving_several_budgets_at_once_matches_solving_each_alone():
+    data = _projected(40, 12, seed=12)
+    budgets = [0, 9, 30, 75]
+
+    together = allocate_bits_for_budgets(data, budgets, SMALL_CONFIG)
+
+    assert set(together) == set(budgets)
+    for budget in budgets:
+        alone = allocate_bits(data, budget, SMALL_CONFIG)
+        assert together[budget].relative_error == pytest.approx(alone.relative_error)
+        assert together[budget].bits_used <= budget
+
+
+def test_empty_budget_list_is_rejected():
+    with pytest.raises(ValueError, match="bit_budgets"):
+        allocate_bits_for_budgets(_projected(10, 4), [])
+
+
+def test_allocation_survives_a_json_roundtrip():
+    import json
+
+    allocation = allocate_bits(_projected(40, 12, seed=13), 60, SMALL_CONFIG)
+
+    restored = BitAllocation.from_dict(json.loads(json.dumps(allocation.to_dict())))
+
+    assert restored == allocation

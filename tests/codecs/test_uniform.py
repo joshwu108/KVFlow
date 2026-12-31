@@ -16,14 +16,15 @@ def _block(seed: int = 0) -> np.ndarray:
 
 
 @pytest.mark.parametrize("bits", [1, 2, 4, 8, 12])
-def test_roundtrip_error_is_at_most_half_a_step(bits):
+def test_roundtrip_error_is_at_most_half_a_step_per_token(bits):
     block = _block()
 
     group = quantize(block, bits)
     restored = dequantize(group)
 
     assert restored.shape == block.shape
-    assert np.max(np.abs(restored - block)) <= group.scale / 2 + 1e-5
+    half_step = group.scale.astype(np.float32)[:, None] / 2
+    assert np.all(np.abs(restored - block) <= half_step + 1e-4)
 
 
 @pytest.mark.parametrize("bits,dtype", [(2, np.uint8), (8, np.uint8), (9, np.uint16)])
@@ -32,16 +33,46 @@ def test_codes_fit_in_the_requested_bit_width(bits, dtype):
 
     assert group.codes.dtype == dtype
     assert group.codes.min() == 0
-    assert group.codes.max() == (1 << bits) - 1
+    assert group.codes.max() <= (1 << bits) - 1
+    assert group.codes.max() >= (1 << bits) - 2
 
 
-def test_constant_block_is_reconstructed_exactly():
+def test_each_token_gets_its_own_16_bit_shift_and_scale():
+    block = _block()
+
+    group = quantize(block, 4)
+
+    assert group.shift.shape == group.scale.shape == (50,)
+    assert group.shift.dtype == group.scale.dtype == np.float16
+    assert np.all(group.shift.astype(np.float32) <= block.min(axis=1))
+    covered = group.shift.astype(np.float32) + 15 * group.scale.astype(np.float32)
+    assert np.all(covered >= block.max(axis=1))
+
+
+def test_tokens_are_quantized_independently():
+    block = _block(3)
+
+    together = dequantize(quantize(block, 4))
+    alone = dequantize(quantize(block[7:8], 4))
+
+    np.testing.assert_array_equal(together[7:8], alone)
+
+
+def test_constant_rows_are_reconstructed_to_header_precision():
     block = np.full((10, 3), 2.5, dtype=np.float32)
 
     group = quantize(block, 2)
 
     np.testing.assert_array_equal(dequantize(group), block)
     assert quantization_error(block, 2) == 0.0
+
+
+def test_values_beyond_the_header_range_are_clipped_not_overflowed():
+    block = np.array([[-1e6, 0.0, 1e6]], dtype=np.float32)
+
+    restored = dequantize(quantize(block, 8))
+
+    assert np.all(np.isfinite(restored))
 
 
 def test_more_bits_give_lower_error():
@@ -66,9 +97,10 @@ def test_out_of_range_bit_width_is_rejected(bits):
         quantize(_block(), bits)
 
 
-def test_empty_block_is_rejected():
-    with pytest.raises(ValueError, match="empty"):
-        quantize(np.zeros((0, 4), dtype=np.float32), 4)
+@pytest.mark.parametrize("shape", [(0, 4), (4,), (2, 0)])
+def test_malformed_block_is_rejected(shape):
+    with pytest.raises(ValueError, match="non-empty"):
+        quantize(np.zeros(shape, dtype=np.float32), 4)
 
 
 def test_group_header_is_shift_plus_scale():

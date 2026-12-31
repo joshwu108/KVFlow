@@ -89,6 +89,18 @@ class ExtractedKVCaches:
     total_features: int  # num_layers * num_features_per_layer
 
 
+def concat_layer_features(caches: ExtractedKVCaches) -> tuple[np.ndarray, np.ndarray]:
+    """Join per-layer caches into one feature vector per token.
+
+    Returns ``(keys, values)``, each of shape ``(num_tokens, total_features)``
+    with layers laid out in ascending order along the feature axis.
+    """
+    ordered = [caches.layers[i] for i in sorted(caches.layers)]
+    keys = np.concatenate([layer.key for layer in ordered], axis=1)
+    values = np.concatenate([layer.value for layer in ordered], axis=1)
+    return keys, values
+
+
 class KVCacheExtractor:
     """Extracts per-layer KV caches from a causal language model."""
 

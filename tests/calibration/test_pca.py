@@ -209,3 +209,42 @@ def test_numpy_and_torch_backends_agree_with_power_iterations():
 def test_negative_n_iter_is_rejected():
     with pytest.raises(ValueError, match="n_iter"):
         PCABasisIdentifier(PCAConfig(n_iter=-1))
+
+
+def test_covariance_backend_matches_exact_svd():
+    matrix, _ = _make_low_rank_matrix(700, 60, 12, seed=3)
+    matrix = matrix + 5.0  # non-zero mean, so centring matters
+    config = PCAConfig(rank=12, backend="covariance", chunk_rows=128)
+
+    basis = PCABasisIdentifier(config).fit(matrix, matrix).key
+
+    centered = matrix - matrix.mean(axis=0)
+    _, exact_s, exact_vt = np.linalg.svd(centered, full_matrices=False)
+    np.testing.assert_allclose(basis.mean, matrix.mean(axis=0), rtol=1e-5)
+    np.testing.assert_allclose(basis.singular_values, exact_s[:12], rtol=1e-3)
+    np.testing.assert_allclose(
+        basis.Vt.T @ basis.Vt, exact_vt[:12].T @ exact_vt[:12], atol=1e-3
+    )
+    assert basis.explained_variance_ratio.sum() == pytest.approx(
+        (exact_s[:12] ** 2).sum() / (exact_s**2).sum(), rel=1e-3
+    )
+
+
+def test_covariance_backend_reads_half_precision_memmaps(tmp_path):
+    matrix, _ = _make_low_rank_matrix(300, 40, 6, seed=4)
+    path = tmp_path / "features.npy"
+    np.save(path, matrix.astype(np.float16))
+    on_disk = np.load(path, mmap_mode="r")
+    config = PCAConfig(rank=6, backend="covariance", chunk_rows=64)
+
+    basis = PCABasisIdentifier(config).fit(on_disk, on_disk).key
+
+    in_memory = (
+        PCABasisIdentifier(config)
+        .fit(matrix.astype(np.float16).astype(np.float32), matrix)
+        .key
+    )
+    np.testing.assert_allclose(
+        basis.singular_values, in_memory.singular_values, rtol=1e-5
+    )
+    assert basis.Vt.shape == (6, 40)

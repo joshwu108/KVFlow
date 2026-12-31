@@ -12,6 +12,11 @@ Two compute paths are provided:
 
 * ``numpy`` reference implementation (CPU, deterministic)
 * ``torch`` GPU implementation (MPS / CUDA) for full-size calibration runs
+
+A third backend, ``covariance``, computes the exact decomposition from the
+feature covariance matrix. It reads the data in chunks, so it works on arrays
+larger than memory (e.g. ``numpy.memmap``), and is the better choice whenever
+the feature count is small enough to hold a ``features x features`` matrix.
 """
 
 from __future__ import annotations
@@ -21,6 +26,8 @@ from typing import Literal
 
 import numpy as np
 
+from kvflow.calibration.kv_extractor import concat_layer_features
+
 try:
     import torch
 
@@ -29,13 +36,14 @@ except ImportError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
     _TORCH_AVAILABLE = False
 
-ComputeBackend = Literal["numpy", "torch"]
+ComputeBackend = Literal["numpy", "torch", "covariance"]
 
 # Default truncation ranks and randomized-SVD settings.
 DEFAULT_RANK = 10_000  # principal components kept (Llama/Mistral/MN-Minitron)
 DEFAULT_QWEN_RANK = 8_000  # principal components kept (Qwen)
 DEFAULT_N_ITER = 8  # subspace (power) iterations for randomized SVD
 DEFAULT_OVERSAMPLE = 10  # extra random probes beyond rank
+DEFAULT_CHUNK_ROWS = 8_192  # rows per pass for the covariance backend
 
 
 @dataclass
@@ -49,6 +57,7 @@ class PCAConfig:
     center: bool = True
     dtype: str = "float32"
     device: str | None = None  # None -> auto (mps/cuda/cpu) for torch backend
+    chunk_rows: int = DEFAULT_CHUNK_ROWS
 
 
 @dataclass
@@ -130,8 +139,11 @@ class PCABasisIdentifier:
         num_layers:
             Number of layers (required when ``per_layer=True``).
         """
-        key_matrix = np.asarray(key_matrix, dtype=np.float32)
-        value_matrix = np.asarray(value_matrix, dtype=np.float32)
+        if self.config.backend != "covariance":
+            # The covariance backend converts chunk by chunk instead, so that
+            # on-disk arrays are never loaded whole.
+            key_matrix = np.asarray(key_matrix, dtype=np.float32)
+            value_matrix = np.asarray(value_matrix, dtype=np.float32)
 
         key_basis = self._fit_one(
             key_matrix, per_layer=per_layer, num_layers=num_layers
@@ -154,19 +166,11 @@ class PCABasisIdentifier:
         a single ``(num_tokens, total_features)`` matrix before fitting.
         """
         if per_layer:
-            key_matrix = np.stack(
-                [caches.layers[i].key for i in sorted(caches.layers)], axis=0
-            )
-            value_matrix = np.stack(
-                [caches.layers[i].value for i in sorted(caches.layers)], axis=0
-            )
+            ordered = [caches.layers[i] for i in sorted(caches.layers)]
+            key_matrix = np.stack([layer.key for layer in ordered], axis=0)
+            value_matrix = np.stack([layer.value for layer in ordered], axis=0)
         else:
-            key_matrix = np.concatenate(
-                [caches.layers[i].key for i in sorted(caches.layers)], axis=1
-            )
-            value_matrix = np.concatenate(
-                [caches.layers[i].value for i in sorted(caches.layers)], axis=1
-            )
+            key_matrix, value_matrix = concat_layer_features(caches)
         return self.fit(
             key_matrix,
             value_matrix,
@@ -198,7 +202,9 @@ class PCABasisIdentifier:
         num_tokens, num_features = matrix.shape
         rank = min(self.config.rank, num_features, num_tokens)
 
-        if self.config.backend == "torch":
+        if self.config.backend == "covariance":
+            Vt, mean, singular_values, evr = self._covariance_eig(matrix, rank)
+        elif self.config.backend == "torch":
             Vt, mean, singular_values, evr = self._randomized_svd_torch(matrix, rank)
         else:
             Vt, mean, singular_values, evr = self._randomized_svd_numpy(matrix, rank)
@@ -320,6 +326,41 @@ class PCABasisIdentifier:
             mean.to(dtype=torch.float32).cpu().numpy(),
             s_rank.cpu().numpy(),
             evr,
+        )
+
+    def _covariance_eig(
+        self, matrix: np.ndarray, rank: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Exact PCA via eigendecomposition of the chunk-accumulated Gram matrix."""
+        num_tokens, num_features = matrix.shape
+        chunk_rows = self.config.chunk_rows
+        starts = range(0, num_tokens, chunk_rows)
+
+        mean = np.zeros(num_features, dtype=np.float64)
+        if self.config.center:
+            for start in starts:
+                chunk = np.asarray(matrix[start : start + chunk_rows], dtype=np.float32)
+                mean += chunk.sum(axis=0, dtype=np.float64)
+            mean /= num_tokens
+        mean32 = mean.astype(np.float32)
+
+        # Centring before the product keeps the float32 chunk Grams accurate;
+        # they are summed in float64 so many chunks do not accumulate error.
+        gram = np.zeros((num_features, num_features), dtype=np.float64)
+        for start in starts:
+            chunk = np.asarray(matrix[start : start + chunk_rows], dtype=np.float32)
+            centered = chunk - mean32
+            gram += centered.T @ centered
+
+        eigenvalues, eigenvectors = np.linalg.eigh(gram)
+        order = np.argsort(eigenvalues)[::-1][:rank]
+        top = np.clip(eigenvalues[order], 0.0, None)
+        total_var = float(np.trace(gram)) + 1e-12
+        return (
+            eigenvectors[:, order].T.astype(np.float32),
+            mean32,
+            np.sqrt(top).astype(np.float32),
+            (top / total_var).astype(np.float32),
         )
 
     # ------------------------------------------------------------------ #

@@ -18,6 +18,7 @@ data may occupy, group headers included.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -90,6 +91,26 @@ class BitAllocation:
         last = self.groups[-1]
         return last.start + last.size
 
+    def to_dict(self) -> dict:
+        """JSON-serialisable form; inverse of :meth:`from_dict`."""
+        return {
+            "groups": [[g.start, g.size, g.bits] for g in self.groups],
+            "num_components": self.num_components,
+            "bit_budget": self.bit_budget,
+            "bits_used": self.bits_used,
+            "relative_error": self.relative_error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> BitAllocation:
+        return cls(
+            groups=tuple(QuantGroup(*group) for group in data["groups"]),
+            num_components=int(data["num_components"]),
+            bit_budget=int(data["bit_budget"]),
+            bits_used=int(data["bits_used"]),
+            relative_error=float(data["relative_error"]),
+        )
+
 
 @dataclass(frozen=True)
 class _Candidate:
@@ -138,28 +159,49 @@ def allocate_bits(
     * len(bit_widths)`` element operations. Memory is one byte per
     ``(component, budget unit)`` state.
     """
-    config = config or BitAllocationConfig()
-    _validate(projected, bit_budget, config)
+    return allocate_bits_for_budgets(projected, [bit_budget], config)[bit_budget]
 
+
+def allocate_bits_for_budgets(
+    projected: np.ndarray,
+    bit_budgets: Sequence[int],
+    config: BitAllocationConfig | None = None,
+) -> dict[int, BitAllocation]:
+    """Optimal allocations for several budgets at the cost of solving one.
+
+    The DP table for the largest budget already contains the optimum for every
+    smaller one, so quantizer simulation and the table fill happen once and
+    each budget only needs its own backtrack.
+    """
+    config = config or BitAllocationConfig()
+    if not bit_budgets:
+        raise ValueError("bit_budgets must not be empty.")
+    _validate(projected, min(bit_budgets), config)
+
+    # pick the rows to estimate error on
     sample = _subsample_rows(np.asarray(projected, dtype=np.float32), config)
     num_components = sample.shape[1]
-    budget_units = bit_budget // config.budget_resolution_bits
-    candidates = _build_candidates(config, num_components, budget_units)
+    max_units = max(bit_budgets) // config.budget_resolution_bits
+    candidates = _build_candidates(config, num_components, max_units)
 
     component_energy = np.sum(sample.astype(np.float64) ** 2, axis=0)
     total_energy = float(component_energy.sum())
     error_deltas = _group_error_deltas(sample, component_energy, candidates)
-    decisions, best_delta = _solve(error_deltas, candidates, budget_units)
-    groups = _backtrack(decisions, candidates, num_components, budget_units)
+    decisions, best_deltas = _solve(error_deltas, candidates, max_units)
 
-    remaining_error = max(total_energy + best_delta, 0.0)
-    return BitAllocation(
-        groups=groups,
-        num_components=num_components,
-        bit_budget=bit_budget,
-        bits_used=sum(g.size * g.bits + config.group_header_bits for g in groups),
-        relative_error=remaining_error / total_energy if total_energy > 0 else 0.0,
-    )
+    allocations = {}
+    for bit_budget in bit_budgets:
+        budget_units = bit_budget // config.budget_resolution_bits
+        groups = _backtrack(decisions, candidates, num_components, budget_units)
+        remaining_error = max(total_energy + float(best_deltas[budget_units]), 0.0)
+        allocations[bit_budget] = BitAllocation(
+            groups=groups,
+            num_components=num_components,
+            bit_budget=bit_budget,
+            bits_used=sum(g.size * g.bits + config.group_header_bits for g in groups),
+            relative_error=remaining_error / total_energy if total_energy > 0 else 0.0,
+        )
+    return allocations
 
 
 def apply_allocation(projected: np.ndarray, allocation: BitAllocation) -> np.ndarray:
@@ -255,6 +297,7 @@ def _group_error_deltas(
     energy_prefix = np.concatenate([[0.0], np.cumsum(component_energy)])
     deltas = np.full((len(candidates), num_components + 1), np.inf)
 
+    # construct the cost table for error change for every group at every position
     for size in sorted({c.size for c in candidates}):
         same_size = [(i, c) for i, c in enumerate(candidates) if c.size == size]
         for end in range(size, num_components + 1):
@@ -271,8 +314,8 @@ def _solve(
     error_deltas: np.ndarray,
     candidates: tuple[_Candidate, ...],
     budget_units: int,
-) -> tuple[np.ndarray, float]:
-    """Run the DP and return the decision table and the best total error delta.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run the DP; return the decision table and the best error delta per budget.
 
     State ``(i, b)`` is the lowest error delta reachable using only the first
     ``i`` components and at most ``b`` budget units. It is reached either by
@@ -285,8 +328,10 @@ def _solve(
     num_components = error_deltas.shape[1] - 1
     decisions = np.zeros((num_components + 1, budget_units + 1), dtype=np.uint8)
     ring_size = max((c.size for c in candidates), default=1) + 1
-    ring = np.zeros((ring_size, budget_units + 1))
+    ring = np.zeros((ring_size, budget_units + 1))  # stores the best delta rows
 
+    # build the table indexed by (i, b)
+    # finds best total delta over first i components using at most b budget units
     for end in range(1, num_components + 1):
         row = ring[(end - 1) % ring_size].copy()
         for index, candidate in enumerate(candidates):
@@ -300,7 +345,7 @@ def _solve(
             decisions[end, cost:][improved] = index + 1
         ring[end % ring_size] = row
 
-    return decisions, float(ring[num_components % ring_size][budget_units])
+    return decisions, ring[num_components % ring_size].copy()
 
 
 def _backtrack(
