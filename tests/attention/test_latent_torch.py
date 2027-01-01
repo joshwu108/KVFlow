@@ -231,12 +231,20 @@ def test_half_precision_cache_stays_close_to_single_precision():
     torch.testing.assert_close(half.float(), single, atol=2e-2, rtol=0)
 
 
-@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+def _accelerator() -> torch.device | None:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return None
+
+
+@pytest.mark.skipif(_accelerator() is None, reason="needs a CUDA or Apple GPU")
 def test_accelerator_result_matches_cpu():
     cache = _cache()
     key_bases = _head_bases(cache["keys"], [8, 8])
     value_bases = _head_bases(cache["values"], [8, 8])
-    device = torch.device("mps")
+    device = _accelerator()
     key_basis = LayerBasis.from_head_bases(key_bases, device=device)
     value_basis = LayerBasis.from_head_bases(value_bases, device=device)
 
@@ -251,7 +259,7 @@ def test_accelerator_result_matches_cpu():
         theta=THETA,
     )
 
-    assert output.device.type == "mps"
+    assert output.device.type == device.type
     expected = _torch_output(cache, key_bases, value_bases)
     torch.testing.assert_close(output.cpu(), expected, atol=TOLERANCE, rtol=0)
 

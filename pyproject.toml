@@ -41,3 +41,8 @@ testpaths = ["tests"]
 python_files = "test_*.py"
 python_functions = "test_*"
 addopts = "-q"
+
+[tool.coverage.run]
+# The Triton kernels only run on Linux with an NVIDIA GPU, so counting them
+# would make coverage depend on the machine the tests ran on.
+omit = ["src/kvflow/attention/kernels/*"]
