@@ -27,6 +27,11 @@ dev = [
     "ruff>=0.1.0",
     "mypy>=1.0",
 ]
+# GPU kernels. Left unpinned on purpose: each PyTorch release requires one
+# exact Triton version on Linux, and that requirement decides which is installed.
+gpu = [
+    "triton; platform_system == 'Linux'",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

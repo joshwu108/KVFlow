@@ -7,8 +7,16 @@ src/kvflow.egg-info/dependency_links.txt
 src/kvflow.egg-info/requires.txt
 src/kvflow.egg-info/top_level.txt
 src/kvflow/attention/__init__.py
+src/kvflow/attention/latent.py
+src/kvflow/attention/latent_torch.py
+src/kvflow/attention/rope.py
 src/kvflow/calibration/__init__.py
+src/kvflow/calibration/bit_allocation.py
 src/kvflow/calibration/datasets.py
 src/kvflow/calibration/kv_extractor.py
 src/kvflow/calibration/pca.py
 src/kvflow/codecs/__init__.py
+src/kvflow/codecs/kv_cache.py
+src/kvflow/codecs/store.py
+src/kvflow/codecs/transform.py
+src/kvflow/codecs/uniform.py
