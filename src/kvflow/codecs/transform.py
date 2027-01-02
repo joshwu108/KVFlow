@@ -95,14 +95,15 @@ class TransformCodec:
     # ------------------------------------------------------------------ #
     def encode(self, features: np.ndarray) -> bytes:
         """Compress ``(num_tokens, num_features)`` features into a byte string."""
+        # project features onto PCA basis then pack/quantize latents and write out as bytes
         payload = self.pack(self.project(features))
-        body = zlib.compress(payload, self.deflate_level)
+        body = zlib.compress(payload, self.deflate_level) # lossless compression
         header = _HEADER.pack(MAGIC, FORMAT_VERSION, features.shape[0], len(payload))
-        return header + body
+        return header + body # return token count so decode can cut bytes back up
 
     def decode(self, blob: bytes) -> np.ndarray:
         """Reconstruct float32 features from a blob produced by :meth:`encode`."""
-        info = inspect_blob(blob)
+        info = inspect_blob(blob) # get header info
         payload = zlib.decompress(blob[_HEADER.size :])
         if len(payload) != info.payload_bytes:
             raise ValueError(
@@ -122,6 +123,7 @@ class TransformCodec:
                 f"Expected shape (num_tokens, {self.num_features}), "
                 f"got {features.shape}"
             )
+        # pca projection
         return (features - self.mean) @ self.components.T
 
     def reconstruct(self, projected: np.ndarray) -> np.ndarray:
@@ -145,8 +147,10 @@ class TransformCodec:
         header_bytes = num_tokens * _HEADER_ITEM_BYTES
         offset = 0
         for group in self.allocation.groups:
+            # read 868 shifts
             shift = np.frombuffer(payload, HEADER_DTYPE, num_tokens, offset)
             offset += header_bytes
+            # read 868 scales
             scale = np.frombuffer(payload, HEADER_DTYPE, num_tokens, offset)
             offset += header_bytes
             num_codes = num_tokens * group.size
