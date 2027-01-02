@@ -63,9 +63,14 @@ class CacheLayout:
 class CompressedKVCache:
     """A KV cache with its middle span stored as two compressed blobs.
 
-    ``head`` and ``tail`` hold the uncompressed spans as tensors of shape
-    ``(num_layers, 2, num_kv_heads, span, head_dim)`` where index 0/1 along the
-    second axis selects keys/values.
+    Structure: head(0-3) -> compressed key + value blob(4-871) -> tail (872-999)
+
+    Arguments:
+        seq_len: the total number of tokens
+        head: the first four tokens untouched
+        tail: last 128 tokens untouched
+        key_blob: all middle keys compressed into one byte string
+        value_blob: all middle values comrpessed into one byte string
     """
 
     seq_len: int
@@ -118,7 +123,7 @@ class KVCacheCodec:
     # Public API
     # ------------------------------------------------------------------ #
     def compress(self, cache: DynamicCache) -> CompressedKVCache:
-        stacked = self._stack_cache(cache)  # (layers, 2, heads, seq, head_dim)
+        stacked = self._stack_cache(cache)  # turn model cache into this format(layers, 2, heads, seq, head_dim)
         seq_len = stacked.shape[-2]
         start, end = self.compressed_span(seq_len)
         head = stacked[..., :start, :].cpu()
@@ -126,7 +131,7 @@ class KVCacheCodec:
         if end == start:
             return CompressedKVCache(seq_len, head, tail, None, None)
 
-        keys, values = self.to_features(stacked[..., start:end, :], start)
+        keys, values = self.to_features(stacked[..., start:end, :], start) #undo rotation
         return CompressedKVCache(
             seq_len=seq_len,
             head=head,
@@ -220,10 +225,11 @@ class KVCacheCodec:
         )
 
     def _flatten(self, tensor: torch.Tensor) -> np.ndarray:
+        # CRUCIAL for PCA basis projection we need(868, 7168) instead of (28, 2, 868, 128)
         """``(layers, heads, tokens, dim)`` -> ``(tokens, layers * heads * dim)``."""
         num_tokens = tensor.shape[-2]
         return (
-            tensor.permute(2, 0, 1, 3)
+            tensor.permute(2, 0, 1, 3) #reorder the way the axes are grouped
             .reshape(num_tokens, self.layout.num_features)
             .cpu()
             .numpy()
