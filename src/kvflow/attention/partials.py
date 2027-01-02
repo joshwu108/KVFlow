@@ -56,6 +56,31 @@ def dense_partials(
     )
 
 
+def latent_partials(
+    queries: torch.Tensor,
+    key_latents: torch.Tensor,
+    value_latents: torch.Tensor,
+    key_basis: LayerBasis,
+    key_positions: torch.Tensor,
+    query_position: int,
+    theta: float = DEFAULT_ROPE_THETA,
+) -> Partials:
+    """One segment covering a run of latent tokens.
+
+    Keys are expanded and rotated only to be scored; values are summed while
+    still latent, so the value sum is ``value_rank`` wide and needs
+    :func:`expand_partials` before it can be merged with full-width sums.
+    """
+    keys = key_basis.reconstruct(key_latents)
+    scores = _grouped_scores(queries, keys, key_positions, query_position, theta)
+    largest = scores.amax(dim=-1)
+    weights = torch.exp(scores - largest[..., None])
+    acc = weights @ value_latents.to(weights.dtype)
+    return Partials(
+        largest.unsqueeze(2), weights.sum(dim=-1).unsqueeze(2), acc.unsqueeze(2)
+    )
+
+
 def expand_partials(parts: Partials, value_basis: LayerBasis) -> Partials:
     """Turn latent value sums into full-width ones.
 

@@ -4,6 +4,8 @@ For every layer this script
 
 1. fits a per-head basis for keys and for values on calibration text,
 2. lets the bit allocator choose a fixed-width code layout for a storage budget,
+   and separately keeps only the leading directions of each basis (rank only,
+   numbers left as they are),
 3. replays one decode step on held-out text through the fused kernel, and
 4. compares the result with the attention output the model itself computed.
 
@@ -64,6 +66,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chunk-tokens", type=int, default=1024)
     parser.add_argument("--eval-tokens", type=int, default=2048)
     parser.add_argument("--ratios", type=float, nargs="+", default=[4.0, 6.0, 8.0])
+    parser.add_argument("--ranks", type=int, nargs="+", default=[96, 64, 48, 32])
     parser.add_argument("--sink-tokens", type=int, default=4)
     parser.add_argument("--window-tokens", type=int, default=64)
     return parser.parse_args()
@@ -175,6 +178,11 @@ def calibrate(model, chunks: torch.Tensor, ratios: list[float]) -> list[dict]:
     return layers
 
 
+def truncated(basis: LayerBasis, rank: int) -> LayerBasis:
+    """The basis cut down to its ``rank`` strongest directions."""
+    return LayerBasis(basis.components[:, :rank].contiguous(), basis.mean)
+
+
 def relative_error(output: torch.Tensor, expected: torch.Tensor) -> float:
     return float((output - expected).norm() / expected.norm())
 
@@ -223,29 +231,49 @@ def _mixed_reference(
     )
 
 
+def _settings(
+    step: dict, entry: dict, ratios: list[float], ranks: list[int], middle: slice
+) -> dict[str, tuple]:
+    """Every way of storing the middle tokens: name -> (keys, values, bases)."""
+    k_lat = entry["k"].project(step["k"][:, :, middle]).contiguous()
+    v_lat = entry["v"].project(step["v"][:, :, middle]).contiguous()
+    settings = {"full_rank": (k_lat, v_lat, entry)}
+    for ratio in ratios:
+        settings[f"coded_{ratio:g}x"] = (
+            code_latents(k_lat, entry["layouts"]["k", ratio]),
+            code_latents(v_lat, entry["layouts"]["v", ratio]),
+            entry,
+        )
+    for rank in ranks:
+        short = {"k": truncated(entry["k"], rank), "v": truncated(entry["v"], rank)}
+        k_short = k_lat[..., :rank].contiguous()
+        v_short = v_lat[..., :rank].contiguous()
+        settings[f"rank_{rank}"] = (k_short, v_short, short)
+        settings[f"rank_{rank}_keys"] = (k_short, v_lat, {**entry, "k": short["k"]})
+        settings[f"rank_{rank}_values"] = (k_lat, v_short, {**entry, "v": short["v"]})
+    return settings
+
+
 def evaluate_layer(
-    step: dict, entry: dict, ratios: list[float], edges: tuple[int, int]
+    step: dict,
+    entry: dict,
+    ratios: list[float],
+    ranks: list[int],
+    edges: tuple[int, int],
 ) -> dict:
-    """Errors of one layer for full-rank latents and every coded setting."""
+    """Errors of one layer for full-rank, rank-only and coded storage."""
     tokens = step["k"].shape[2]
     results = {}
     for protect in (False, True):
         sink, window = edges if protect else (0, 0)
         middle = slice(sink, tokens - window)
-        k_lat = entry["k"].project(step["k"][:, :, middle]).contiguous()
-        v_lat = entry["v"].project(step["v"][:, :, middle]).contiguous()
-        settings = {"full_rank": (k_lat, v_lat)}
-        for ratio in ratios:
-            settings[f"coded_{ratio:g}x"] = (
-                code_latents(k_lat, entry["layouts"]["k", ratio]),
-                code_latents(v_lat, entry["layouts"]["v", ratio]),
-            )
-        for name, (keys, values) in settings.items():
-            output = _mixed_kernel(step, keys, values, entry, middle)
+        settings = _settings(step, entry, ratios, ranks, middle)
+        for name, (keys, values, bases) in settings.items():
+            output = _mixed_kernel(step, keys, values, bases, middle)
             decoded = [
                 x.decode() if isinstance(x, CodedLatents) else x for x in (keys, values)
             ]
-            reference = _mixed_reference(step, *decoded, entry, middle)
+            reference = _mixed_reference(step, *decoded, bases, middle)
             results[f"{name}{'_protected' if protect else ''}"] = {
                 "model_error": relative_error(output, step["o"]),
                 "kernel_gap": float((output - reference).abs().max()),
@@ -291,6 +319,7 @@ def main() -> None:
                 decode_step(captured[index], position, theta),
                 entry,
                 args.ratios,
+                args.ranks,
                 (args.sink_tokens, args.window_tokens),
             )
             for position in positions

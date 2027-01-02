@@ -137,6 +137,46 @@ def latent_attention(
     return value_basis.reconstruct(mixed_latents)
 
 
+def latent_span(tokens: int, sink_tokens: int, window_tokens: int) -> tuple[int, int]:
+    """Half-open range of cached tokens that are held as latents.
+
+    The first ``sink_tokens`` and the last ``window_tokens`` of a cache stay
+    full size; everything between them is latent. A short cache has no latent
+    tokens, which shows as an empty range.
+    """
+    if sink_tokens < 0 or window_tokens < 0:
+        raise ValueError("sink_tokens and window_tokens must not be negative")
+    start = min(sink_tokens, tokens)
+    return start, max(start, tokens - window_tokens)
+
+
+def mixed_attention(
+    queries: np.ndarray,
+    keys: np.ndarray,
+    values: np.ndarray,
+    key_basis: HeadBasis,
+    value_basis: HeadBasis,
+    key_positions: np.ndarray,
+    query_position: int,
+    sink_tokens: int,
+    window_tokens: int,
+    theta: float = DEFAULT_ROPE_THETA,
+) -> np.ndarray:
+    """One decode step on a cache that is latent only in its middle.
+
+    ``keys`` and ``values`` are the full-size ``(tokens, head_dim)`` vectors
+    the model produced. The tokens in :func:`latent_span` are replaced by what
+    their latents expand to, and all tokens then share one softmax. This is
+    the reference for a cache that stores that middle as latents.
+    """
+    keys = np.array(keys, dtype=_FLOAT)
+    values = np.array(values, dtype=_FLOAT)
+    start, end = latent_span(keys.shape[0], sink_tokens, window_tokens)
+    keys[start:end] = key_basis.reconstruct(key_basis.project(keys[start:end]))
+    values[start:end] = value_basis.reconstruct(value_basis.project(values[start:end]))
+    return dense_attention(queries, keys, values, key_positions, query_position, theta)
+
+
 def _rotated_scores(
     queries: np.ndarray,
     keys: np.ndarray,

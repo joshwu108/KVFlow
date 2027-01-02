@@ -5,6 +5,8 @@ from kvflow.attention.latent import (
     dense_attention,
     latent_attention,
     latent_scores,
+    latent_span,
+    mixed_attention,
 )
 from kvflow.attention.rope import (
     DEFAULT_ROPE_THETA,
@@ -19,6 +21,8 @@ __all__ = [
     "dense_attention",
     "latent_attention",
     "latent_scores",
+    "latent_span",
+    "mixed_attention",
     "rope_angles",
     "rotate_keys",
     "rotate_keys_torch",
