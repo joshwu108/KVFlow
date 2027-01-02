@@ -14,6 +14,12 @@ the same number of tokens, so no padding is needed and no question sees
 anything but its own text. The questions used are therefore the ones with the
 most common prompt lengths, taken in dataset order.
 
+With greedy decoding this model sometimes repeats itself until the token
+limit and never states an answer. ``--force-from results.json`` takes such
+runs from an earlier result file, replays them to the point where they were
+cut off, appends "The final answer is" and reads the number the model then
+writes. Every question then has a final answer.
+
 Example:
 
     python benchmarks/evaluate_latent_gsm8k.py \\
@@ -25,6 +31,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 from pathlib import Path
@@ -51,6 +58,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=25)
     parser.add_argument("--max-new-tokens", type=int, default=4096)
     parser.add_argument("--skip-stock", action="store_true")
+    parser.add_argument("--force-from", type=Path, default=None)
+    parser.add_argument("--force-tokens", type=int, default=12)
     parser.add_argument("--dtype", default="float16")
     parser.add_argument("--device", default=None)
     add_latent_arguments(parser)
@@ -177,6 +186,98 @@ def answer_batch(model, tokenizer, bases, items: list[dict], args) -> list[dict]
     return rows
 
 
+def forcing_suffix(tokenizer, text: str) -> list[int]:
+    """Tokens that make the model state its answer, closing the reasoning if open."""
+    close = "" if "</think>" in text else "\n</think>\n"
+    return tokenizer.encode(
+        f"{close}\n\nThe final answer is \\boxed{{", add_special_tokens=False
+    )
+
+
+def forced_tokens(model, latent, rows: list[dict], label: str, args) -> torch.Tensor:
+    """What a group of cut-off runs writes once told to give the answer.
+
+    Every row has the same prompt length and the same forcing suffix. The
+    latent path replays the run as it happened: an ordinary pass over the
+    prompt, then one decode step per generated token.
+    """
+    device = next(model.parameters()).device
+    prompts = torch.tensor([row["prompt"] for row in rows], device=device)
+    history = torch.tensor(
+        [row["runs"][label]["token_ids"] + row["suffix"] for row in rows], device=device
+    )
+    if latent is None:
+        ids = torch.cat([prompts, history], dim=1)
+        return stock_generate(model, ids, args.force_tokens, model.config.eos_token_id)
+    latent.reset()
+    latent.prefill(prompts)
+    logits = latent.step(history)
+    written = []
+    for _ in range(args.force_tokens):
+        written.append(logits[:, -1].argmax(dim=-1, keepdim=True))
+        logits = latent.step(written[-1])
+    return torch.cat(written, dim=1)
+
+
+def force_answers(model, tokenizer, bases, rows: list[dict], label: str, args) -> None:
+    """Add ``forced_answer`` to every run of ``label`` that never finished."""
+    groups: dict[tuple[int, int, int], list[dict]] = {}
+    for row in rows:
+        run = row["runs"][label]
+        if run["finished"]:
+            continue
+        text = tokenizer.decode(run["token_ids"], skip_special_tokens=True)
+        row["suffix"] = forcing_suffix(tokenizer, text)
+        key = (len(row["prompt"]), len(run["token_ids"]), len(row["suffix"]))
+        groups.setdefault(key, []).append(row)
+    for group in groups.values():
+        if label == STOCK:
+            written = forced_tokens(model, None, group, label, args)
+        else:
+            with latent_model(model, bases, label, cache_config(args)) as latent:
+                written = forced_tokens(model, latent, group, label, args)
+        for row, tokens in zip(group, written.tolist(), strict=True):
+            text = tokenizer.decode(tokens, skip_special_tokens=True).split("}")[0]
+            run = row["runs"][label]
+            run["forced_answer"] = to_number(text)
+            run["forced_correct"] = is_correct(run["forced_answer"], row["reference"])
+        logger.info("%s: forced %d answers", label, len(group))
+
+
+def final_scores(rows: list[dict], label: str) -> dict:
+    """Accuracy when a run that never finished is scored by its forced answer."""
+    runs = [row["runs"][label] for row in rows]
+    final = [
+        run["correct"] if run["finished"] else run["forced_correct"] for run in runs
+    ]
+    return {
+        "final_accuracy": float(np.mean(final)),
+        "finished": int(sum(run["finished"] for run in runs)),
+        "finished_correct": int(sum(run["correct"] for run in runs if run["finished"])),
+        "forced": int(sum(not run["finished"] for run in runs)),
+        "forced_correct": int(
+            sum(run["forced_correct"] for run in runs if not run["finished"])
+        ),
+    }
+
+
+def force_from(model, tokenizer, bases, args: argparse.Namespace) -> None:
+    """Second pass over a result file: give every cut-off run a final answer."""
+    report = json.loads(args.force_from.read_text())
+    data = load_dataset("openai/gsm8k", "main", split="test")
+    rows = report["questions"]
+    for row in rows:
+        question = data[row["question_index"]]["question"]
+        row["prompt"] = build_prompt(tokenizer, question)
+    for label in rows[0]["runs"]:
+        force_answers(model, tokenizer, bases, rows, label, args)
+        report["summary"][label].update(final_scores(rows, label))
+    for row in rows:
+        row.pop("suffix", None)
+    write_json(args.out, report)
+    logger.info("wrote %s", args.out)
+
+
 def summarize(rows: list[dict], label: str) -> dict:
     """Accuracy of one setting, and how closely it follows the stock model."""
     mine = [row["runs"][label] for row in rows]
@@ -219,6 +320,9 @@ def main() -> None:
     device = pick_device(args.device)
     model, tokenizer = load_model(args.model, device, args.dtype)
     bases = HeadBases.load(args.bases)
+    if args.force_from is not None:
+        force_from(model, tokenizer, bases, args)
+        return
     data = load_dataset("openai/gsm8k", "main", split="test")
     prompts = [build_prompt(tokenizer, item["question"]) for item in data]
     batches = choose_batches(prompts, args.questions, args.batch_size)

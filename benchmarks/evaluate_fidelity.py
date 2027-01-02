@@ -8,6 +8,11 @@ teacher-forced over the document's final tokens. Reported per ratio:
 * next-token loss / perplexity, and how often the top prediction is unchanged
 * KL divergence from the uncompressed predictive distribution
 * achieved storage ratios, before and after entropy coding
+
+With ``--latent-bases`` the same documents are also decoded by the model
+reading a low-rank cache directly, with no restore step, at each pair of
+key/value ranks in ``--ranks``. Those rows are labelled ``latent K/V mode``
+and are scored by the same code. ``--codec`` may then be left out.
 """
 
 from __future__ import annotations
@@ -33,7 +38,9 @@ from common import (
     storage_stats,
     write_json,
 )
+from latent_common import MODES, add_latent_arguments, latent_document_metrics
 
+from kvflow.calibration.head_basis import HeadBases
 from kvflow.codecs.kv_cache import CacheLayout, KVCacheCodec
 
 logger = logging.getLogger("evaluate_fidelity")
@@ -42,7 +49,7 @@ logger = logging.getLogger("evaluate_fidelity")
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", required=True)
-    parser.add_argument("--codec", required=True, type=Path)
+    parser.add_argument("--codec", type=Path, default=None)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--calibration", type=Path, default=None)
     parser.add_argument("--ratios", type=float, nargs="+", default=[8, 16, 32, 64])
@@ -52,7 +59,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--continuation", type=int, default=256)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--device", default=None)
-    return parser.parse_args()
+    parser.add_argument("--dtype", default="float16")
+    parser.add_argument(
+        "--doc-indices",
+        type=int,
+        nargs="+",
+        default=None,
+        help="evaluate only these documents of the sample (0-based)",
+    )
+    parser.add_argument("--modes", nargs="+", default=["prefill"], choices=MODES)
+    add_latent_arguments(parser, flag="--latent-bases", required=False)
+    args = parser.parse_args()
+    if args.codec is None and args.bases is None:
+        parser.error("give --codec, --latent-bases, or both")
+    return args
 
 
 def relative_error(
@@ -90,7 +110,7 @@ def prediction_metrics(
 
 
 def evaluate_document(
-    model, codecs, token_ids: torch.Tensor, continuation: int
+    model, codecs, token_ids: torch.Tensor, continuation: int, latent=None
 ) -> dict:
     context, tail = token_ids[:, :-continuation], token_ids[:, -continuation:]
     inputs, targets = tail[:, :-1], tail[0, 1:]
@@ -99,6 +119,19 @@ def evaluate_document(
     results = {
         "uncompressed": prediction_metrics(baseline_logits, baseline_logits, targets)
     }
+    if latent is not None:
+        bases, args = latent
+        tokens = {
+            "context": context,
+            "inputs": inputs,
+            "targets": targets,
+            "baseline": baseline_logits,
+        }
+        results.update(
+            latent_document_metrics(model, bases, args, tokens, prediction_metrics)
+        )
+    if not codecs:
+        return results
     reference_codec = next(iter(codecs.values()))
     original_keys, original_values = span_features(reference_codec, cache)
 
@@ -130,7 +163,10 @@ def aggregate(per_document: list[dict], labels: list[str]) -> dict:
                 [row[name] for row in rows]
             )
         entry["perplexity"] = float(np.exp(entry["nll"]))
-        if label != "uncompressed":
+        for name in ("cache_ratio", "latent_token_ratio"):
+            if name in rows[0]:
+                entry[name] = float(np.mean([row[name] for row in rows]))
+        if "raw_bytes" in rows[0]:
             for name in ("key_relative_error", "value_relative_error"):
                 entry[name] = float(np.mean([row[name] for row in rows]))
             totals = {
@@ -165,13 +201,8 @@ def aggregate(per_document: list[dict], labels: list[str]) -> dict:
     return summary
 
 
-def main() -> None:
-    configure_logging()
-    args = parse_args()
-    device = pick_device(args.device)
-    model, tokenizer = load_model(args.model, device)
-    layout = CacheLayout.from_model_config(model.config)
-    codecs = load_cache_codecs(args.codec, args.ratios, layout)
+def held_out_documents(args: argparse.Namespace, tokenizer) -> list:
+    """Evaluation documents: never seen in calibration, optionally a subset."""
     docs = sample_documents(
         args.model,
         tokenizer,
@@ -181,12 +212,28 @@ def main() -> None:
         seed=args.seed,
         exclude_ids=calibration_doc_ids(args.calibration),
     )
+    if args.doc_indices is not None:
+        docs = [docs[index] for index in args.doc_indices]
+    return docs
+
+
+def main() -> None:
+    configure_logging()
+    args = parse_args()
+    device = pick_device(args.device)
+    model, tokenizer = load_model(args.model, device, args.dtype)
+    codecs = {}
+    if args.codec is not None:
+        layout = CacheLayout.from_model_config(model.config)
+        codecs = load_cache_codecs(args.codec, args.ratios, layout)
+    latent = None if args.bases is None else (HeadBases.load(args.bases), args)
+    docs = held_out_documents(args, tokenizer)
     logger.info("evaluating %d documents", len(docs))
 
     per_document = []
     for index, doc in enumerate(docs):
         token_ids = torch.from_numpy(doc.token_ids)[None].to(device)
-        metrics = evaluate_document(model, codecs, token_ids, args.continuation)
+        metrics = evaluate_document(model, codecs, token_ids, args.continuation, latent)
         per_document.append(
             {"source": doc.source, "num_tokens": doc.num_tokens, "metrics": metrics}
         )
@@ -199,7 +246,7 @@ def main() -> None:
             doc.num_tokens,
         )
 
-    labels = ["uncompressed", *codecs]
+    labels = list(per_document[0]["metrics"])
     summary = {"all": aggregate(per_document, labels)}
     for source in sorted({doc["source"] for doc in per_document}):
         subset = [doc for doc in per_document if doc["source"] == source]
